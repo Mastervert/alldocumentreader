@@ -4,7 +4,7 @@ var COLORS=[['Sage','#5E7F5A'],['Ocean','#3E6D8F'],['Plum','#7A5575'],['Amber','
 var ICONS=['folder','book','music','plane','camera','code','shopping-cart','palette','barbell','bulb','paw','gift','heart','star','home','car','coffee','world'];
 var FT={doc:['Word document','file-type-doc','.docx'],xls:['Spreadsheet','file-spreadsheet','.xlsx'],ppt:['Presentation','presentation','.pptx'],txt:['Text note','file-text','.txt']};
 var cats=[{id:'c1',name:'Study',icon:'school',bg:'var(--bg-accent)',fg:'var(--text-accent)',children:[]},{id:'c2',name:'Work',icon:'briefcase',bg:'var(--bg-pro)',fg:'var(--text-pro)',children:[]},{id:'c3',name:'Family',icon:'users',bg:'var(--bg-warning)',fg:'var(--text-warning)',children:[]},{id:'c4',name:'Health',icon:'heartbeat',bg:'var(--bg-danger)',fg:'var(--text-danger)',children:[]},{id:'c5',name:'Finance',icon:'wallet',bg:'var(--bg-success)',fg:'var(--text-success)',children:[]}];
-var files=[{id:'f1',name:'Problem_Solving_Lecture_Notes.pdf',t:'pdf',loc:'Downloads',size:'1.2 MB',date:'Oct 2'},{id:'f2',name:'Assignment_Draft.docx',t:'doc',loc:'Documents',size:'86 KB',date:'Oct 1'},{id:'f3',name:'Intro_Lecture_Slides.pptx',t:'ppt',loc:'WhatsApp/Documents',size:'3.4 MB',date:'Sep 30'},{id:'f4',name:'Budget_2026.xlsx',t:'xls',loc:'Documents',size:'54 KB',date:'Sep 28'},{id:'f6',name:'Gym_Plan.txt',t:'txt',loc:'Downloads',size:'2 KB',date:'Sep 25'}];
+var files=[];
 var tab='home',path=[],sel={},selMode=false,sheet=null,hideOrg=false,q='',clip=null,lastTrash=null,drawer=false,impSel={},newName='',ci=0,ni=0,newType='doc',renameId=null,nid=0,aq='';
 function mix(h){return h+'38';}
 function fileById(id){return files.filter(function(f){return f.id===id;})[0];}
@@ -19,6 +19,183 @@ function fileWhere(id){var l=locate(id);if(!l||!l.parent)return '';var d=dests()
 function inside(node,target){if(node===target)return true;return (node.children||[]).some(function(c){return c.type!=='file'&&inside(c,target);});}
 function uniq(dest,name,isFile){var names=live(dest).map(function(c){return c.type==='file'?fileById(c.id).name:c.name;});if(names.indexOf(name)<0)return name;var dot=isFile?name.lastIndexOf('.'):-1,base=dot>0?name.slice(0,dot):name,ext=dot>0?name.slice(dot):'',cand=base+' - Copy'+ext,i=2;while(names.indexOf(cand)>-1){cand=base+' - Copy ('+i+')'+ext;i++;}return cand;}
 function newFile(name,t,loc,from){var f={id:'x'+(++nid),name:name,t:t,loc:loc||'Created in app',size:from?from.size:'1 KB',date:'Today'};if(from&&DOCS[from.id])DOCS[f.id]=DOCS[from.id];files.push(f);return f;}
+/* Real device file import. Opens the phone/browser file picker, reads each chosen
+   file, parses it into the DOCS structure, and adds it to the GLOBAL "All documents"
+   pool — NOT to any folder. Files always appear in All documents; organizing them
+   into classifications/folders is a separate, optional move action (see transfer()).
+   This matches how a real file manager works: importing a file makes it available
+   everywhere; filing it is a later choice.
+
+   Supported formats (parsers.js, loaded before org.js):
+     .txt .csv .md .json .log  -> parseTextDoc (plain text, inline)
+     .pdf                      -> Parsers.parsePdf (pdf.js, real text layer)
+     .docx                     -> Parsers.parseDocx (fflate unzip + XML)
+     .xlsx                     -> Parsers.parseXlsx
+     .pptx                     -> Parsers.parsePptx
+   Legacy .doc/.xls/.ppt (pre-2007 binary) fall back to a labeled note. */
+
+// Parse a single File into a DOCS object (Promise). Shared by importRealFiles
+// and scanFolder so both code paths stay in sync.
+function parseFileIntoDocs(file){
+  var name=file.name;
+  var ext=name.toLowerCase().split('.').pop();
+  if(ext==='txt'||ext==='csv'||ext==='md'||ext==='markdown'||ext==='json'||ext==='log'){
+    return new Promise(function(res,rej){
+      var r=new FileReader();
+      r.onload=function(){ try{ res(parseTextDoc(name,r.result)); }catch(e){ rej(e); } };
+      r.onerror=function(){ rej(r.error||new Error('read error')); };
+      r.readAsText(file);
+    });
+  }
+  var P=window.Parsers;
+  if(!P) return Promise.resolve({noun:'file',units:[{label:name,blocks:[['h',name],['p','Imported from your device ('+realSize(file.size)+').']]}]});
+  if(ext==='pdf') return P.parsePdf(file);
+  if(ext==='docx') return P.parseDocx(file);
+  if(ext==='xlsx') return P.parseXlsx(file);
+  if(ext==='pptx') return P.parsePptx(file);
+  // Legacy binary office formats (.doc/.xls/.ppt) or unsupported extensions.
+  return Promise.resolve(P.failDocs(name,
+    'This older '+ext.toUpperCase()+' format is not read in full yet. Save it as .'+(ext==='doc'?'docx':ext==='xls'?'xlsx':'pptx')+' to read its text.'));
+}
+
+// Add a parsed File to the global pool (no folder binding). Returns the new file
+// record. Used by both the picker import and the folder scan.
+function addImportedFile(file){
+  var name=file.name;
+  var t=detectType(name);
+  return newFile(name,t,'Imported',realSize(file.size));
+}
+
+function importRealFiles(){
+  var inp=document.createElement('input');
+  inp.type='file';
+  inp.multiple=true;
+  inp.accept='.txt,.csv,.md,.markdown,.json,.log,.pdf,.docx,.doc,.xlsx,.xls,.pptx,.ppt,text/plain,text/csv,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.openxmlformats-officedocument.presentationml.presentation';
+  inp.onchange=function(){
+    var list=[].slice.call(inp.files);
+    if(!list.length)return;
+    runImport(list, false);
+  };
+  inp.click();
+}
+
+// Scan a whole folder from the device (File System Access API, Chromium 86+).
+// Walks every readable file under the picked directory and imports the supported
+// ones into the global pool. Falls back to the multi-file picker on browsers that
+// don't support showDirectoryPicker (Safari, older WebViews) so the feature still
+// works there, just one selection at a time.
+function scanFolder(){
+  if(!window.showDirectoryPicker){ importRealFiles(); return; }
+  window.showDirectoryPicker().then(function(dir){
+    var found=[];
+    var exts=['txt','csv','md','markdown','json','log','pdf','docx','doc','xlsx','xls','pptx','ppt'];
+    function walk(d){
+      var vals=[];
+      // AsyncIterator shim: some implementations expose values(), others need
+      // a for-await-of we can't rely on in older engines. Try .values() first.
+      try{
+        var it=d.values();
+        var p=Promise.resolve();
+        var step;
+        step=function(){
+          return it.next().then(function(r){
+            if(r.done) return;
+            var handle=r.value;
+            vals.push(handle);
+            return step();
+          });
+        };
+        return step().then(function(){
+          // recurse into subdirectories sequentially
+          var chain=Promise.resolve();
+          vals.forEach(function(h){
+            chain=chain.then(function(){
+              if(h.kind==='file'){
+                return h.getFile().then(function(f){
+                  var e=f.name.toLowerCase().split('.').pop();
+                  if(f.size>0 && exts.indexOf(e)>-1) found.push(f);
+                }).catch(function(){});
+              }else if(h.kind==='directory'){
+                return walk(h);
+              }
+            });
+          });
+          return chain;
+        });
+      }catch(e){ return Promise.resolve(); }
+    }
+    return walk(dir).then(function(){
+      if(!found.length){ toast('No readable documents found in that folder.'); return; }
+      runImport(found, true);
+    });
+  }).catch(function(){ /* user cancelled — silent */ });
+}
+
+// Shared worker for both import paths: parse a list of File objects, add each to
+// the global pool, then render + toast. If fromScan is true, the toast mentions
+// the folder scan so the user knows what happened.
+function runImport(list, fromScan){
+  var done=0, added=[];
+  var heavy=list.some(function(f){ return /\.(pdf|docx|xlsx|pptx)$/i.test(f.name); });
+  if(heavy || list.length>3) toast(fromScan?('Scanning '+list.length+' documents…'):('Reading '+list.length+' documents…'));
+  list.forEach(function(file){
+    var f=addImportedFile(file);
+    added.push(f);
+    parseFileIntoDocs(file).then(function(doc){
+      DOCS[f.id]=doc;
+      done++;checkAll();
+    }).catch(function(){
+      DOCS[f.id]=window.Parsers?window.Parsers.failDocs(file.name,'An unexpected error occurred while reading this file.'):
+        {noun:'file',units:[{label:file.name,blocks:[['h',file.name],['p','Could not read this file.']]}]};
+      done++;checkAll();
+    });
+  });
+  function checkAll(){
+    if(done!==list.length)return;
+    sheet=null;
+    render(true);
+    var msg=added.length+' document'+(added.length===1?'':'s')+' imported';
+    if(fromScan) msg+=' from your folder';
+    toast(msg+'. Find them in All documents.');
+  }
+}
+function detectType(name){
+  var e=name.toLowerCase().split('.').pop();
+  if(e==='pdf')return 'pdf';
+  if(e==='docx'||e==='doc')return 'doc';
+  if(e==='xlsx'||e==='xls'||e==='csv')return e==='csv'?'csv':'xls';
+  if(e==='pptx'||e==='ppt')return 'ppt';
+  return 'txt';
+}
+function realSize(bytes){
+  if(bytes<1024)return bytes+' B';
+  if(bytes<1024*1024)return (bytes/1024).toFixed(1)+' KB';
+  return (bytes/1024/1024).toFixed(1)+' MB';
+}
+/* Parse a plain-text file into the DOCS structure the viewer/Dan expect.
+   Splits on blank lines into units; each non-empty line becomes a block
+   (heading if it is short and has no terminal punctuation, paragraph otherwise). */
+function parseTextDoc(name,text){
+  var units=[];
+  var paras=text.replace(/\r\n/g,'\n').split(/\n\s*\n/);
+  paras.forEach(function(p,idx){
+    var lines=p.split('\n').filter(function(l){return l.trim().length;});
+    if(!lines.length)return;
+    var blocks=[];
+    var first=lines[0].trim();
+    var isHead=first.length<=80&&!/[.;:]$/.test(first)&&(lines.length>1||first.split(/\s+/).length<=12);
+    if(isHead)blocks.push(['h',first]),lines=lines.slice(1);
+    lines.forEach(function(l){
+      var t=l.trim();
+      if(!t)return;
+      if(/^[•\-*]\s+/.test(t))blocks.push(['l',t.replace(/^[•\-*]\s+/,'')]);
+      else blocks.push(['p',t]);
+    });
+    if(blocks.length)units.push({label:isHead?first:('Section '+(units.length+1)),blocks:blocks});
+  });
+  if(!units.length)units.push({label:name,blocks:[['p','(This file is empty.)']]});
+  return {noun:'section',units:units};
+}
 function cloneNode(n){var c={type:'folder',id:'n'+(++nid),name:n.name,children:[]};n.children.forEach(function(ch){if(ch.type==='file'){var f=fileById(ch.id);if(f.trashed)return;var nf=newFile(f.name,f.t,f.loc,f);c.children.push({type:'file',id:nf.id});}else c.children.push(cloneNode(ch));});return c;}
 function transfer(ids,dest0,m){var n=0,blocked=0;ids.forEach(function(id){var f=fileById(id),loc=locate(id),dest=(f&&cats.indexOf(dest0)>-1)?defFolder(dest0):dest0;
 if(f){if(f.trashed)return;if(m==='cut'){if(loc)loc.arr.splice(loc.idx,1);dest.children.push({type:'file',id:id});n++;}else{var nf=newFile(uniq(dest,f.name,true),f.t,f.loc,f);dest.children.push({type:'file',id:nf.id});n++;}}
@@ -46,7 +223,7 @@ if(selecting())return '<div style="'+base+'">'+ic('x','clear')+'<span style="fon
 if(tab==='home'&&path.length){var crumb=path.length>1?'<div style="font-size:12px;color:var(--text-secondary);">'+esc(path.map(function(p){return p.name;}).join(' / '))+'</div>':'';return '<div style="'+base+'">'+ic('arrow-left','pathback')+'<div style="flex:1;min-width:0;margin-left:4px;"><div style="font-size:18px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">'+esc(cur().name)+'</div>'+crumb+'</div>'+selIcon+'</div>';}
 if(tab==='home')return '<div style="'+base+'">'+ic('menu-2','drawer')+'<span style="font-size:18px;font-weight:500;flex:1;text-align:center;">Home</span><span style="width:36px;"></span></div>';
 if(tab==='tools')return '<div style="'+base+'"><span style="font-size:18px;font-weight:500;flex:1;">Tools</span></div>';
-if(tab==='all')return '<div style="'+base+'"><span style="font-size:18px;font-weight:500;flex:1;">All documents</span><span data-act="hide" style="padding:8px 12px;border-radius:999px;font-size:12px;cursor:pointer;border:0.5px solid var(--border-strong);background:'+(hideOrg?'var(--bg-accent)':'transparent')+';color:'+(hideOrg?'var(--text-accent)':'var(--text-secondary)')+';">Hide organized</span>'+selIcon+'</div>';
+if(tab==='all')return '<div style="'+base+'"><span style="font-size:18px;font-weight:500;flex:1;">All documents</span><i class="ti ti-folder-search" data-act="scanfolder" role="button" aria-label="Scan a folder" title="Scan a folder" style="font-size:22px;padding:6px;margin:-6px;cursor:pointer;color:var(--text-secondary);"></i><i class="ti ti-upload" data-act="import" role="button" aria-label="Import documents" title="Import documents" style="font-size:22px;padding:6px;margin:-6px;cursor:pointer;color:var(--text-secondary);"></i><span data-act="hide" style="padding:8px 12px;border-radius:999px;font-size:12px;cursor:pointer;border:0.5px solid var(--border-strong);background:'+(hideOrg?'var(--bg-accent)':'transparent')+';color:'+(hideOrg?'var(--text-accent)':'var(--text-secondary)')+';">Hide organized</span>'+selIcon+'</div>';
 if(tab==='favs')return '<div style="'+base+'"><span style="font-size:18px;font-weight:500;flex:1;">Favorites</span>'+selIcon+'</div>';
 return '<div style="'+base+'"><span style="font-size:18px;font-weight:500;">Search</span></div>';}
 function pasteBar(){if(!clip||selecting())return '';var n=clip.ids.length,inF=tab==='home'&&path.length;return '<div style="display:flex;align-items:center;gap:8px;padding:10px 14px;border-top:0.5px solid var(--border);background:var(--bg-accent);"><i class="ti ti-'+(clip.mode==='cut'?'cut':'copy')+'" style="font-size:20px;color:var(--text-accent);"></i><span style="flex:1;font-size:13px;color:var(--text-accent);">'+n+' '+(n===1?'item':'items')+' '+(clip.mode==='cut'?'cut':'copied')+(inF?'':'. Open a folder to paste')+'</span>'+(inF?'<button data-act="paste">Paste here</button>':'')+ic('x','clearclip','color:var(--text-accent);')+'</div>';}
@@ -57,15 +234,15 @@ var A='var(--text-accent)',B='var(--text-secondary)';return pasteBar()+'<div sty
 function sheetRow(r){return '<div data-act="'+r[2]+'" data-k="'+esc(r[3]||'')+'" role="button" style="display:flex;align-items:center;gap:14px;padding:12px 8px;min-height:44px;cursor:pointer;border-radius:12px;"><i class="ti ti-'+r[0]+'" style="font-size:22px;color:var(--text-secondary);"></i><span style="font-size:15px;">'+r[1]+'</span></div>';}
 function importCands(){return files.filter(function(f){return !f.trashed&&((locate(f.id)||{}).parent!==cur());}).sort(function(a,b){return (fileWhere(a.id)?1:0)-(fileWhere(b.id)?1:0);});}
 function orgSheet(){var tp='<p style="font-size:16px;font-weight:500;margin:0 0 8px;">',inner=null;
-if(sheet==='create')inner=tp+'Create new</p>'+[['folder-plus','Folder','mkfolder',''],['file-type-doc','Word document','mkfile','doc'],['file-spreadsheet','Spreadsheet (Excel)','mkfile','xls'],['presentation','Presentation (PowerPoint)','mkfile','ppt'],['file-text','Text note','mkfile','txt'],['file-import','Import documents','import','']].map(sheetRow).join('');
-else if(sheet==='ctx'){var r=[['folder-plus','New folder','mkfolder',''],['file-plus','New document…','plus',''],['file-import','Import documents','import','']];if(clip)r.push(['clipboard','Paste here','paste','']);if(live(cur()).length)r.push(['checks','Select all','selall','']);inner=tp+'Options</p>'+r.map(sheetRow).join('');}
+if(sheet==='create')inner=tp+'Create new</p>'+[['folder-plus','Folder','mkfolder',''],['file-type-doc','Word document','mkfile','doc'],['file-spreadsheet','Spreadsheet (Excel)','mkfile','xls'],['presentation','Presentation (PowerPoint)','mkfile','ppt'],['file-text','Text note','mkfile','txt'],['file-import','Import documents','import',''],['folder-search','Scan a folder','scanfolder','']].map(sheetRow).join('');
+else if(sheet==='ctx'){var r=[['folder-plus','New folder','mkfolder',''],['file-plus','New document…','plus',''],['file-import','Import documents','import',''],['folder-search','Scan a folder','scanfolder','']];if(clip)r.push(['clipboard','Paste here','paste','']);if(live(cur()).length)r.push(['checks','Select all','selall','']);inner=tp+'Options</p>'+r.map(sheetRow).join('');}
 else if(sheet==='ctxroot')inner=tp+'Options</p>'+[['plus','New category','newcat',''],['settings','Settings','gear','']].map(sheetRow).join('');
 else if(sheet==='import'){var k=Object.keys(impSel).length;inner=tp+'Import documents</p><p style="font-size:12px;color:var(--text-secondary);margin:0 0 8px;">Importing moves a file into '+esc(cur().name)+'.</p><input id="impq" type="text" placeholder="Search by document name" value="'+esc(iq)+'" style="width:100%;margin:0 0 8px;"><div id="implist">'+impListHtml()+'</div>'+'<div class="stick" style="position:sticky;bottom:0;background:var(--surface-2);padding:12px 0 16px;display:flex;gap:8px;"><button data-act="closesheet" style="flex:1;">Cancel</button><button data-act="doimport" style="flex:1;" '+(k?'':'disabled')+'>'+(k?'Import '+k:'Import')+'</button></div>';}
 else if(sheet==='more'){var ids=Object.keys(sel),hasFile=ids.some(function(id){return fileById(id);}),allFav=ids.filter(function(id){return fileById(id);}).every(function(id){return fileById(id).fav;}),rows=[['folder-share','Move to…','move',''],['share','Share…','selshare','']];if(ids.length===1)rows.push(['pencil','Rename','rename','']);if(ids.length===1&&hasFile)rows.push(['file-text','Print','selprint','']);if(hasFile)rows.push(['star',allFav?'Remove from Favorites':'Add to Favorites','fav','']);rows.push(['checks','Select all','selall','']);inner=tp+ids.length+' selected</p>'+rows.map(sheetRow).join('');}
 else if(sheet==='move')inner=tp+'Move to…</p>'+dests().map(function(d,i){if(d.path.some(function(p){return sel[p.id];}))return '';return '<div data-act="dest" data-i="'+i+'" style="display:flex;align-items:center;gap:10px;padding:10px 8px 10px '+(8+d.depth*16)+'px;cursor:pointer;border-radius:12px;"><i class="ti ti-folder" style="font-size:20px;color:var(--text-secondary);"></i><span style="font-size:14px;">'+esc(d.node.name)+'</span></div>';}).join('');
-else if(sheet==='pick'){var vb=pkSt.mode==='cut'?'Move':'Copy',pr='display:flex;align-items:center;gap:12px;padding:12px 8px;min-height:44px;cursor:pointer;border-radius:12px;',nn=Object.keys(sel).length;
-if(!pkSt.cat)inner=tp+vb+' '+items(nn).replace('item','document')+' to…</p><p style="font-size:12px;color:var(--text-secondary);margin:0 0 6px;">Choose a category</p>'+cats.map(function(c,i){var fc=c.children.filter(function(x){return x.type!=='file';}).length;return '<div data-act="pickcat" data-i="'+i+'" role="button" style="'+pr+'"><div style="width:36px;height:36px;border-radius:12px;background:'+c.bg+';display:flex;align-items:center;justify-content:center;"><i class="ti ti-'+c.icon+'" style="font-size:20px;color:'+c.fg+';"></i></div><span style="flex:1;font-size:15px;">'+esc(c.name)+'</span><span style="font-size:12px;color:var(--text-secondary);">'+items(fc).replace('item','folder')+'</span><i class="ti ti-chevron-right" style="font-size:16px;color:var(--text-muted);"></i></div>';}).join('');
-else inner='<div data-act="pickback" role="button" style="'+pr+'margin-bottom:4px;"><i class="ti ti-arrow-left" style="font-size:20px;"></i><span style="font-size:16px;font-weight:500;">'+esc(pkSt.cat.name)+'</span></div><p style="font-size:12px;color:var(--text-secondary);margin:0 8px 6px;">'+vb+' into which folder?</p>'+dests().map(function(x,i){if(x.path[0]!==pkSt.cat||x.node===pkSt.cat)return '';return '<div data-act="pickdest" data-i="'+i+'" role="button" style="'+pr+'padding-left:'+(8+(x.depth-1)*16)+'px;"><i class="ti ti-folder" style="font-size:20px;color:var(--text-secondary);"></i><span style="font-size:14px;flex:1;">'+esc(x.node.name)+'</span>'+(x.node.def?'<span style="font-size:11px;color:var(--text-muted);">Default</span>':'')+'</div>';}).join('');}
+else if(sheet==='pick'){var vb=pk.mode==='cut'?'Move':'Copy',pr='display:flex;align-items:center;gap:12px;padding:12px 8px;min-height:44px;cursor:pointer;border-radius:12px;',nn=Object.keys(sel).length;
+if(!pk.cat)inner=tp+vb+' '+items(nn).replace('item','document')+' to…</p><p style="font-size:12px;color:var(--text-secondary);margin:0 0 6px;">Choose a category</p>'+cats.map(function(c,i){var fc=c.children.filter(function(x){return x.type!=='file';}).length;return '<div data-act="pickcat" data-i="'+i+'" role="button" style="'+pr+'"><div style="width:36px;height:36px;border-radius:12px;background:'+c.bg+';display:flex;align-items:center;justify-content:center;"><i class="ti ti-'+c.icon+'" style="font-size:20px;color:'+c.fg+';"></i></div><span style="flex:1;font-size:15px;">'+esc(c.name)+'</span><span style="font-size:12px;color:var(--text-secondary);">'+items(fc).replace('item','folder')+'</span><i class="ti ti-chevron-right" style="font-size:16px;color:var(--text-muted);"></i></div>';}).join('');
+else inner='<div data-act="pickback" role="button" style="'+pr+'margin-bottom:4px;"><i class="ti ti-arrow-left" style="font-size:20px;"></i><span style="font-size:16px;font-weight:500;">'+esc(pk.cat.name)+'</span></div><p style="font-size:12px;color:var(--text-secondary);margin:0 8px 6px;">'+vb+' into which folder?</p>'+dests().map(function(x,i){if(x.path[0]!==pk.cat||x.node===pk.cat)return '';return '<div data-act="pickdest" data-i="'+i+'" role="button" style="'+pr+'padding-left:'+(8+(x.depth-1)*16)+'px;"><i class="ti ti-folder" style="font-size:20px;color:var(--text-secondary);"></i><span style="font-size:14px;flex:1;">'+esc(x.node.name)+'</span>'+(x.node.def?'<span style="font-size:11px;color:var(--text-muted);">Default</span>':'')+'</div>';}).join('');}
 else if(sheet==='newcat'){var hex=COLORS[ci][1],lb='font-size:12px;color:var(--text-secondary);margin:8px 0 6px;';inner=tp+'New category</p><div style="display:flex;align-items:center;gap:12px;padding:12px 14px;border-radius:16px;background:'+mix(hex)+';margin-bottom:12px;"><i class="ti ti-'+ICONS[ni]+'" style="font-size:24px;color:'+hex+';"></i><span id="pvName" style="font-size:15px;font-weight:500;color:'+hex+';">'+(esc(newName)||'Category name')+'</span></div><input id="nameInput" type="text" maxlength="30" placeholder="Hobbies" value="'+esc(newName)+'" style="width:100%;"><p id="err" style="font-size:13px;color:var(--text-danger);margin:6px 0 0;min-height:18px;"></p><p style="'+lb+'">Color</p><div style="display:grid;grid-template-columns:repeat(6,1fr);gap:6px;justify-items:center;">'+COLORS.map(function(c,i){return '<div data-act="pickcolor" data-i="'+i+'" role="button" style="width:36px;height:36px;border-radius:50%;background:'+c[1]+';border:2px solid '+(i===ci?'var(--text-primary)':'transparent')+';cursor:pointer;display:flex;align-items:center;justify-content:center;">'+(i===ci?'<i class="ti ti-check" style="font-size:18px;color:#fff;"></i>':'')+'</div>';}).join('')+'</div><p style="'+lb+'">Icon</p><div style="display:grid;grid-template-columns:repeat(6,1fr);gap:6px;">'+ICONS.map(function(n,i){var on=i===ni;return '<div data-act="pickicon" data-i="'+i+'" role="button" style="height:40px;border-radius:12px;background:'+(on?mix(hex):'var(--surface-1)')+';border:1px solid '+(on?hex:'transparent')+';display:flex;align-items:center;justify-content:center;cursor:pointer;"><i class="ti ti-'+n+'" style="font-size:20px;color:'+(on?hex:'var(--text-secondary)')+';"></i></div>';}).join('')+'</div><div class="stick" style="position:sticky;bottom:0;background:var(--surface-2);padding:12px 0 16px;margin-top:8px;display:flex;gap:8px;"><button data-act="closesheet" style="flex:1;">Cancel</button><button data-act="create" style="flex:1;">Create</button></div>';}
 else if(sheet==='newfolder'||sheet==='rename'||sheet==='newfile'){var rn=sheet==='rename',nf=sheet==='newfile';inner=tp+(rn?'Rename':(nf?'New '+FT[newType][0]:'New folder'))+'</p><input id="nameInput" type="text" maxlength="60" placeholder="'+(nf?'Untitled':'GST 112')+'" value="'+esc(newName)+'" style="width:100%;"><p id="err" style="font-size:13px;color:var(--text-danger);margin:6px 0 0;min-height:18px;"></p><div style="display:flex;gap:8px;margin-top:8px;"><button data-act="closesheet" style="flex:1;">Cancel</button><button data-act="create" style="flex:1;">'+(rn?'Save':'Create')+'</button></div>';}
 return inner;}
@@ -85,7 +262,8 @@ else if(n==='selall'){sheet=null;visibleIds().forEach(function(id){sel[id]=true;
 else if(n==='plus'){if(path.length===1&&tab==='home')openSheetFx('newfolder');else{sheet='create';render(true);}}
 else if(n==='mkfolder'||n==='newfolder'||n==='newcat'){openSheetFx(n==='mkfolder'?'newfolder':n);}
 else if(n==='mkfile'){newType=d.k;openSheetFx('newfile','Untitled');}
-else if(n==='import'){impSel={};iq='';sheet='import';render(true);}
+else if(n==='import'){importRealFiles();return true;}
+else if(n==='scanfolder'){scanFolder();return true;}
 else if(n==='impick'){if(impSel[d.id])delete impSel[d.id];else impSel[d.id]=true;renderSheet();}
 else if(n==='doimport'){var r=transfer(Object.keys(impSel),cur(),'cut');impSel={};sheet=null;render(true);toast(items(r.n)+' imported into '+cur().name);}
 else if(n==='addone'){transfer([d.id],cur(),'cut');render(true);toast('Added to '+cur().name);}
@@ -93,15 +271,15 @@ else if(n==='closesheet'){sheet=null;render(true);}
 else if(n==='pickcolor'){ci=+d.i;renderSheet();}
 else if(n==='pickicon'){ni=+d.i;renderSheet();}
 else if(n==='hide'){hideOrg=!hideOrg;render(true);}
-else if(n==='cut'||n==='copy'){if(tab==='all'){pkSt={mode:n,cat:null};sheet='pick';render(true);return true;}var ids=Object.keys(sel);clip={mode:n,ids:ids};exitSel();render(true);toast(items(ids.length)+(n==='cut'?' cut':' copied')+'. Open a folder and tap Paste here');}
+else if(n==='cut'||n==='copy'){if(tab==='all'){pk={mode:n,cat:null};sheet='pick';render(true);return true;}var ids=Object.keys(sel);clip={mode:n,ids:ids};exitSel();render(true);toast(items(ids.length)+(n==='cut'?' cut':' copied')+'. Open a folder and tap Paste here');}
 else if(n==='paste'){sheet=null;var r2=transfer(clip.ids,cur(),clip.mode),m=clip.mode;if(m==='cut')clip=null;render(true);toast(r2.blocked&&!r2.n?"Can't move a folder into itself":items(r2.n)+(m==='cut'?' moved here':' pasted here'));}
 else if(n==='clearclip'){clip=null;render(true);}
 else if(n==='more'){sheet='more';render(true);}
 else if(n==='move'){sheet='move';render(true);}
 else if(n==='rename'){renameId=Object.keys(sel)[0];var f0=fileById(renameId),l0=locate(renameId);openSheetFx('rename',f0?f0.name:(l0?l0.node.name:''));}
-else if(n==='pickcat'){pkSt.cat=cats[+d.i];renderSheet();}
-else if(n==='pickback'){pkSt.cat=null;renderSheet();}
-else if(n==='pickdest'){var pt=dests()[+d.i],pr3=transfer(Object.keys(sel),pt.node,pkSt.mode);exitSel();sheet=null;render(true);toast(items(pr3.n).replace('item','document')+(pkSt.mode==='cut'?' moved to ':' copied to ')+pt.label);}
+else if(n==='pickcat'){pk.cat=cats[+d.i];renderSheet();}
+else if(n==='pickback'){pk.cat=null;renderSheet();}
+else if(n==='pickdest'){var pt=dests()[+d.i],pr3=transfer(Object.keys(sel),pt.node,pk.mode);exitSel();sheet=null;render(true);toast(items(pr3.n).replace('item','document')+(pk.mode==='cut'?' moved to ':' copied to ')+pt.label);}
 else if(n==='dest'){var t=dests()[+d.i],r3=transfer(Object.keys(sel),t.node,'cut');exitSel();sheet=null;render(true);toast(items(r3.n)+' moved to '+t.label);}
 else if(n==='fav'){var i2=Object.keys(sel).filter(function(id){return fileById(id);}),all=i2.every(function(id){return fileById(id).fav;});i2.forEach(function(id){fileById(id).fav=!all;});exitSel();sheet=null;render(true);toast(all?'Removed from Favorites':'Added to Favorites');}
 else if(n==='del'){lastTrash=deleteSel();exitSel();sheet=null;render(true);toast('Moved to Trash',true);}
@@ -115,16 +293,20 @@ else return false;
 return true;}
 
 function allList(){var s=aq.trim().toLowerCase();return files.filter(function(f){return !f.trashed&&(!hideOrg||!fileWhere(f.id))&&(!s||f.name.toLowerCase().indexOf(s)>-1);});}
-function allResHtml(){var l=allList(),s=aq.trim();if(!l.length)return s?emptyBox('search','No document named “'+esc(s)+'”','Check the spelling or try fewer letters.'):emptyBox('checks','All caught up','Every document is organized.');return '<p style="font-size:12px;color:var(--text-secondary);margin:0 8px 6px;">'+(s?items(l.length).replace('item','document')+' found':items(l.length).replace('item','document'))+'</p>'+(s?'':hint())+l.map(fileRow).join('');}
+function allResHtml(){var l=allList(),s=aq.trim();if(!l.length){
+  if(s) return emptyBox('search','No document named “'+esc(s)+'”','Check the spelling or try fewer letters.');
+  if(!files.length) return '<div style="text-align:center;padding:56px 12px 0;"><i class="ti ti-file-import" style="font-size:40px;color:var(--text-muted);"></i><p style="font-size:16px;font-weight:500;margin:12px 0 4px;">No documents yet</p><p style="font-size:13px;color:var(--text-secondary);margin:0 0 16px;line-height:1.5;">Import files from your device, or scan a whole folder. Imported documents always appear here in All documents — organize them into classifications later.</p><div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;"><button data-act="import">Import documents</button><button data-act="scanfolder" style="background:transparent;border:0.5px solid var(--border-strong);color:var(--text-primary);">Scan a folder</button></div></div>';
+  return emptyBox('checks','All caught up','Every document is organized into a folder.');
+}return '<p style="font-size:12px;color:var(--text-secondary);margin:0 8px 6px;">'+(s?items(l.length).replace('item','document')+' found':items(l.length).replace('item','document'))+'</p>'+(s?'':hint())+l.map(fileRow).join('');}
 function allHtml(){return '<div style="padding:4px 14px 90px;"><input id="allq" type="text" placeholder="Search by document name" value="'+esc(aq)+'" style="width:100%;margin:4px 0 8px;"><div id="allres">'+allResHtml()+'</div></div>';}
 
-var pkSt={mode:'copy',cat:null};
+var pk={mode:'copy',cat:null};
 function ensureDef(c){if(!c.children.some(function(x){return x.def;}))c.children.unshift({type:'folder',id:'d'+(++nid),name:'General',def:true,children:[]});}
 function defFolder(c){ensureDef(c);return c.children.filter(function(x){return x.def;})[0];}
 cats.forEach(ensureDef);
 
 var TOOLS=[['repeat','Convert','Word to PDF and other formats','how to convert'],['files','Merge','Combine documents into one','how to merge'],['cut','Split','Cut a document into parts','how to split'],['pencil','Sign','Add your signature','how to sign'],['file-text','Edit text','Change text in any document','how to edit']];
-/* NOTE: toolsHtml is defined in tools.js (and upgraded with illustrations in toolart.js). Do not redefine it here — that would shadow the live version. The earlier tryDan-based toolsHtml was removed. */
+function toolsHtml(){return '<div style="padding:4px 14px 90px;"><p style="font-size:13px;color:var(--text-secondary);margin:4px 4px 12px;line-height:1.5;">Pick a tool. Dan will guide you through it.</p><div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">'+TOOLS.map(function(o){return '<div data-act="tryDan" data-t="'+o[3]+'" role="button" style="padding:14px 12px;border-radius:16px;border:0.5px solid var(--border-strong);cursor:pointer;min-height:96px;"><div style="width:40px;height:40px;border-radius:12px;background:var(--bg-accent);display:flex;align-items:center;justify-content:center;margin-bottom:10px;"><i class="ti ti-'+o[0]+'" style="font-size:22px;color:var(--text-accent);"></i></div><div style="font-size:15px;font-weight:500;">'+o[1]+'</div><div style="font-size:12px;color:var(--text-secondary);margin-top:2px;line-height:1.4;">'+o[2]+'</div></div>';}).join('')+'</div></div>';}
 
 var iq='';
 function impListHtml(){var s=iq.trim().toLowerCase(),cand=importCands().filter(function(f){return !s||f.name.toLowerCase().indexOf(s)>-1;});if(!cand.length)return '<p style="font-size:13px;color:var(--text-secondary);text-align:center;padding:24px 8px;">'+(s?'No document named “'+esc(iq.trim())+'”.':'No documents to import.')+'</p>';return cand.map(function(f){var on=!!impSel[f.id],w=fileWhere(f.id);return '<div data-act="impick" data-id="'+f.id+'" role="button" style="display:flex;align-items:center;gap:12px;padding:8px;border-radius:12px;cursor:pointer;background:'+(on?'var(--bg-accent)':'transparent')+';min-height:44px;">'+tile(f.t,32)+'<div style="flex:1;min-width:0;"><div style="font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">'+esc(f.name)+'</div><div style="font-size:12px;color:var(--text-secondary);">'+esc(f.loc)+(w?' · in '+esc(w):'')+'</div></div><i class="ti ti-circle'+(on?'-check':'')+'" style="font-size:22px;color:'+(on?'var(--text-accent)':'var(--text-muted)')+';"></i></div>';}).join('');}
@@ -136,5 +318,5 @@ function nodeFiles(n){var out=[];(n.children||[]).forEach(function(c){if(c.type=
 function foldCard(n,attrs,badge,style){var fl=nodeFiles(n),ic=fl.slice(0,3).map(function(f){var ty=TY[f.t]||TY.txt;return {label:f.name,html:'<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;background:'+ty[2]+'2E;color:'+ty[2]+';"><i class="ti ti-'+ty[1]+'" style="font-size:calc(var(--if-tile,48px)*.52);"></i></div>'};});
  return IconFolder.html({title:n.name,meta:fl.length+(fl.length===1?' document':' documents'),icons:ic,attrs:attrs,badge:badge,style:'height:150px;'+(style||'')});}
 function catBadge(c){return '<span class="ifold-badge" style="background:'+c.bg+';color:'+c.fg+';"><i class="ti ti-'+c.icon+'" style="font-size:18px;"></i></span>';}
-/* demo data: a few documents already filed so the folder cards show their fan */
-(function(){var put=function(ci,ids){var f=defFolder(cats[ci]);ids.forEach(function(id){f.children.push({type:'file',id:id});});};put(0,['f1','f2','f3']);put(3,['f6']);put(4,['f4']);})();
+/* Empty by default: the user imports their own documents via the real file picker
+   (see importRealFiles). No demo content is shown on first launch. */
